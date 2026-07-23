@@ -83,6 +83,13 @@ impl SymbolTable {
                 return format!("{}+0x{:x}", sym.name, addr - sym.start);
             }
         }
+        // No symbol found — include the containing file if known
+        if let Some(mapping) = self.find_mapping(addr) {
+            if let Some(ref path) = mapping.path {
+                let offset_in_file = addr - mapping.start + mapping.offset;
+                return format!("[{}+0x{:x}]", path, offset_in_file);
+            }
+        }
         format!("0x{:x}", addr)
     }
 
@@ -238,11 +245,11 @@ fn parse_elf_symbols(file_path: &str, mappings: &[MemoryMapping]) -> Vec<Symbol>
         };
 
         for sym in sym_table.iter() {
-            // Only consider function symbols with nonzero size
+            // Only consider function symbols with a defined address
             if sym.st_symtype() != elf::abi::STT_FUNC {
                 continue;
             }
-            if sym.st_size == 0 || sym.st_value == 0 {
+            if sym.st_value == 0 {
                 continue;
             }
 
@@ -252,13 +259,33 @@ fn parse_elf_symbols(file_path: &str, mappings: &[MemoryMapping]) -> Vec<Symbol>
             };
 
             let adjusted_start = sym.st_value.wrapping_add(relocation_offset);
-            let adjusted_end = adjusted_start + sym.st_size;
+            let adjusted_end = if sym.st_size > 0 {
+                adjusted_start + sym.st_size
+            } else {
+                // Placeholder — will be fixed up after sorting
+                adjusted_start
+            };
 
             symbols.push(Symbol {
                 start: adjusted_start,
                 end: adjusted_end,
                 name,
             });
+        }
+    }
+
+    // Sort by start address and infer sizes for zero-size symbols
+    symbols.sort_by_key(|s| s.start);
+    for i in 0..symbols.len() {
+        if symbols[i].end == symbols[i].start {
+            // Infer end from the next symbol's start, or use a default span
+            let inferred_end = if i + 1 < symbols.len() {
+                symbols[i + 1].start
+            } else {
+                // Last symbol with unknown size — give it a reasonable default
+                symbols[i].start + 64
+            };
+            symbols[i].end = inferred_end;
         }
     }
 
@@ -923,5 +950,30 @@ mod tests {
 
         // In the gap between mappings
         assert!(st.find_mapping(0x3000).is_none());
+    }
+
+    #[test]
+    fn test_symbol_table_resolve_falls_back_to_file() {
+        let mut st = SymbolTable::new();
+        st.mappings.insert(
+            0x400000,
+            MemoryMapping {
+                start: 0x400000,
+                end: 0x500000,
+                executable: true,
+                offset: 0x1000,
+                path: Some("/usr/bin/python3.14".to_string()),
+            },
+        );
+        // No symbols — should fall back to [file+offset]
+        let result = st.resolve(0x420000);
+        assert_eq!(result, "[/usr/bin/python3.14+0x21000]");
+    }
+
+    #[test]
+    fn test_symbol_table_resolve_unmapped_address() {
+        let st = SymbolTable::new();
+        // No mappings, no symbols — raw hex
+        assert_eq!(st.resolve(0xdeadbeef), "0xdeadbeef");
     }
 }

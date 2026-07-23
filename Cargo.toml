@@ -10,3 +10,7 @@ elf = "0.8.0"
 inferno = "0.12.8"
 nix = { version = "0.31.3", features = ["ptrace", "signal", "process"] }
 signal-hook = "0.3"
+
+[profile.release]
+lto = true
+debug = "line-tables-only"
