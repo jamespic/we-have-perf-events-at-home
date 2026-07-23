@@ -189,7 +189,94 @@ fn parse_maps_line(line: &str) -> Option<MemoryMapping> {
     })
 }
 
-/// Parse an ELF file and extract symbols, adjusted for the load address
+/// Extract function symbols from an already-parsed ELF file, applying the given relocation offset.
+fn extract_symbols_from_elf(
+    elf_file: &elf::ElfBytes<elf::endian::AnyEndian>,
+    relocation_offset: u64,
+) -> Vec<Symbol> {
+    let mut symbols = Vec::new();
+
+    for section_name in &[".symtab", ".dynsym"] {
+        let (sym_table, str_table) = match *section_name {
+            ".symtab" => match elf_file.symbol_table() {
+                Ok(Some(pair)) => pair,
+                _ => continue,
+            },
+            ".dynsym" => match elf_file.dynamic_symbol_table() {
+                Ok(Some(pair)) => pair,
+                _ => continue,
+            },
+            _ => continue,
+        };
+
+        for sym in sym_table.iter() {
+            if sym.st_symtype() != elf::abi::STT_FUNC {
+                continue;
+            }
+            if sym.st_value == 0 {
+                continue;
+            }
+
+            let name = match str_table.get(sym.st_name as usize) {
+                Ok(n) => n.to_string(),
+                Err(_) => continue,
+            };
+
+            let adjusted_start = sym.st_value.wrapping_add(relocation_offset);
+            let adjusted_end = if sym.st_size > 0 {
+                adjusted_start + sym.st_size
+            } else {
+                adjusted_start
+            };
+
+            symbols.push(Symbol {
+                start: adjusted_start,
+                end: adjusted_end,
+                name,
+            });
+        }
+    }
+
+    symbols
+}
+
+/// Extract the GNU build ID from an ELF file, if present.
+fn extract_build_id(elf_file: &elf::ElfBytes<elf::endian::AnyEndian>) -> Option<Vec<u8>> {
+    let notes_shdr = elf_file
+        .section_header_by_name(".note.gnu.build-id")
+        .ok()
+        .flatten()?;
+    let notes = elf_file.section_data_as_notes(&notes_shdr).ok()?;
+    for note in notes {
+        if let elf::note::Note::GnuBuildId(build_id) = note {
+            return Some(build_id.0.to_vec());
+        }
+    }
+    None
+}
+
+/// Find a debug symbol file via GNU build ID.
+///
+/// Looks for files at /usr/lib/debug/.build-id/XX/YYYYYY...YY.debug
+/// where XX is the first byte of the build ID (hex) and YY... is the rest.
+fn find_debug_file_by_build_id(build_id: &[u8]) -> Option<String> {
+    if build_id.len() < 2 {
+        return None;
+    }
+
+    let hex: String = build_id.iter().map(|b| format!("{:02x}", b)).collect();
+    let (prefix, rest) = hex.split_at(2);
+    let path = format!("/usr/lib/debug/.build-id/{}/{}.debug", prefix, rest);
+
+    if std::path::Path::new(&path).exists() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// Parse an ELF file and extract symbols, adjusted for the load address.
+/// Also attempts to load additional symbols from a debug file found via GNU build ID.
 fn parse_elf_symbols(file_path: &str, mappings: &[MemoryMapping]) -> Vec<Symbol> {
     let data = match fs::read(file_path) {
         Ok(d) => d,
@@ -228,49 +315,19 @@ fn parse_elf_symbols(file_path: &str, mappings: &[MemoryMapping]) -> Vec<Symbol>
     let runtime_base = first_mapping.start - first_mapping.offset;
     let relocation_offset = runtime_base.wrapping_sub(elf_base_vaddr);
 
-    let mut symbols = Vec::new();
+    let mut symbols = extract_symbols_from_elf(&elf_file, relocation_offset);
 
-    // Try to parse symbol table sections
-    for section_name in &[".symtab", ".dynsym"] {
-        let (sym_table, str_table) = match *section_name {
-            ".symtab" => match elf_file.symbol_table() {
-                Ok(Some(pair)) => pair,
-                _ => continue,
-            },
-            ".dynsym" => match elf_file.dynamic_symbol_table() {
-                Ok(Some(pair)) => pair,
-                _ => continue,
-            },
-            _ => continue,
-        };
-
-        for sym in sym_table.iter() {
-            // Only consider function symbols with a defined address
-            if sym.st_symtype() != elf::abi::STT_FUNC {
-                continue;
+    // Try to find additional symbols via GNU build ID
+    if let Some(build_id) = extract_build_id(&elf_file) {
+        if let Some(debug_path) = find_debug_file_by_build_id(&build_id) {
+            if let Ok(debug_data) = fs::read(&debug_path) {
+                if let Ok(debug_elf) =
+                    elf::ElfBytes::<elf::endian::AnyEndian>::minimal_parse(&debug_data)
+                {
+                    let debug_symbols = extract_symbols_from_elf(&debug_elf, relocation_offset);
+                    symbols.extend(debug_symbols);
+                }
             }
-            if sym.st_value == 0 {
-                continue;
-            }
-
-            let name = match str_table.get(sym.st_name as usize) {
-                Ok(n) => n.to_string(),
-                Err(_) => continue,
-            };
-
-            let adjusted_start = sym.st_value.wrapping_add(relocation_offset);
-            let adjusted_end = if sym.st_size > 0 {
-                adjusted_start + sym.st_size
-            } else {
-                // Placeholder — will be fixed up after sorting
-                adjusted_start
-            };
-
-            symbols.push(Symbol {
-                start: adjusted_start,
-                end: adjusted_end,
-                name,
-            });
         }
     }
 
@@ -278,11 +335,9 @@ fn parse_elf_symbols(file_path: &str, mappings: &[MemoryMapping]) -> Vec<Symbol>
     symbols.sort_by_key(|s| s.start);
     for i in 0..symbols.len() {
         if symbols[i].end == symbols[i].start {
-            // Infer end from the next symbol's start, or use a default span
             let inferred_end = if i + 1 < symbols.len() {
                 symbols[i + 1].start
             } else {
-                // Last symbol with unknown size — give it a reasonable default
                 symbols[i].start + 64
             };
             symbols[i].end = inferred_end;
