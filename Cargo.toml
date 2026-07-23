@@ -1,0 +1,12 @@
+[package]
+name = "peah"
+version = "0.1.0"
+edition = "2024"
+license = "WTFPL"
+
+[dependencies]
+clap = { version = "4.6.4", features = ["derive"] }
+elf = "0.8.0"
+inferno = "0.12.8"
+nix = { version = "0.31.3", features = ["ptrace", "signal", "process"] }
+signal-hook = "0.3"
