@@ -33,18 +33,21 @@ jobs:
         id: version
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install musl tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
       - name: Set version in Cargo.toml
         run: sed -i "s/^version = \".*\"/version = \"${{ steps.version.outputs.version }}\"/" Cargo.toml
 
-      - name: Build static binary in Alpine container
-        run: |
-          docker run --rm -v "$PWD":/work -w /work alpine:latest sh -c '
-            apk add --no-cache rust cargo musl-dev
-            RUSTFLAGS="-C target-feature=+crt-static" cargo build --release
-          '
+      - name: Build static binary
+        run: cargo build --release --target=x86_64-unknown-linux-musl
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: target/release/peah
+          files: target/x86_64-unknown-linux-musl/release/peah
           generate_release_notes: true
