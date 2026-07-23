@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 use nix::sys::ptrace;
-use nix::sys::signal::Signal;
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 
@@ -565,23 +564,13 @@ fn main() {
         std::process::exit(1);
     }
 
-    // Attach to all targets
+    // Attach to all targets using PTRACE_SEIZE (does not auto-stop the tracee)
     let mut attached: Vec<i32> = Vec::new();
     for &tid in &targets {
         let pid = Pid::from_raw(tid);
-        match ptrace::attach(pid) {
+        match ptrace::seize(pid, ptrace::Options::empty()) {
             Ok(_) => {
-                // Wait for the process to stop after attach
-                match waitpid(pid, None) {
-                    Ok(_) => {
-                        attached.push(tid);
-                        // Resume it so we can sample it later
-                        let _ = ptrace::cont(pid, None);
-                    }
-                    Err(e) => {
-                        eprintln!("Warning: waitpid failed for {}: {}", tid, e);
-                    }
-                }
+                attached.push(tid);
             }
             Err(e) => {
                 eprintln!("Warning: failed to attach to {}: {}", tid, e);
@@ -643,29 +632,53 @@ fn main() {
         }
 
         for &tid in &attached {
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+
             let pid_nix = Pid::from_raw(tid);
 
-            // Send SIGSTOP to interrupt the process
-            if nix::sys::signal::kill(pid_nix, Signal::SIGSTOP).is_err() {
+            // Use PTRACE_INTERRUPT to stop the tracee (no signal involved)
+            if ptrace::interrupt(pid_nix).is_err() {
                 exited.push(tid);
                 continue;
             }
 
-            // Wait for it to actually stop
-            match waitpid(pid_nix, Some(WaitPidFlag::WSTOPPED)) {
-                Ok(WaitStatus::Stopped(_, _)) => {}
-                Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) => {
-                    exited.push(tid);
-                    continue;
+            // Wait for it to actually stop (non-blocking poll to stay responsive to signals)
+            let stopped = loop {
+                if shutdown.load(Ordering::Relaxed) {
+                    // Try to clean up: non-blocking check if it stopped
+                    match waitpid(pid_nix, Some(WaitPidFlag::WSTOPPED | WaitPidFlag::WNOHANG)) {
+                        Ok(WaitStatus::PtraceEvent(_, _, _)) | Ok(WaitStatus::Stopped(_, _)) => {
+                            let _ = ptrace::cont(pid_nix, None);
+                        }
+                        _ => {}
+                    }
+                    break false;
                 }
-                Ok(_) => {
-                    let _ = ptrace::cont(pid_nix, None);
-                    continue;
+                match waitpid(pid_nix, Some(WaitPidFlag::WSTOPPED | WaitPidFlag::WNOHANG)) {
+                    Ok(WaitStatus::PtraceEvent(_, _, _)) | Ok(WaitStatus::Stopped(_, _)) => {
+                        break true;
+                    }
+                    Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) => {
+                        exited.push(tid);
+                        break false;
+                    }
+                    Ok(WaitStatus::StillAlive) => {
+                        // Not stopped yet, brief yield then retry
+                        thread::sleep(Duration::from_micros(100));
+                        continue;
+                    }
+                    Ok(_) => break false,
+                    Err(_) => {
+                        exited.push(tid);
+                        break false;
+                    }
                 }
-                Err(_) => {
-                    exited.push(tid);
-                    continue;
-                }
+            };
+
+            if !stopped {
+                continue;
             }
 
             // Get the symbol table for this TID's owning PID
@@ -693,8 +706,8 @@ fn main() {
     // Detach from all remaining targets
     for &tid in &attached {
         let pid_nix = Pid::from_raw(tid);
-        // Try to stop it first if it's running
-        let _ = nix::sys::signal::kill(pid_nix, Signal::SIGSTOP);
+        // Stop the tracee so we can cleanly detach (no pending signal to worry about)
+        let _ = ptrace::interrupt(pid_nix);
         let _ = waitpid(pid_nix, Some(WaitPidFlag::WSTOPPED));
         let _ = ptrace::detach(pid_nix, None);
     }
