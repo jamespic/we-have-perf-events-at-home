@@ -316,6 +316,16 @@ fn parse_elf_symbols(file_path: &str, mappings: &[MemoryMapping]) -> Vec<Symbol>
 
     let mut symbols = extract_symbols_from_elf(&elf_file, relocation_offset);
 
+    // Find the .text section bounds (relocated) for zero-size symbol inference
+    let text_bounds = elf_file
+        .section_header_by_name(".text")
+        .ok()
+        .flatten()
+        .map(|shdr| {
+            let start = shdr.sh_addr.wrapping_add(relocation_offset);
+            (start, start + shdr.sh_size)
+        });
+
     // Try to find additional symbols via GNU build ID
     if let Some(build_id) = extract_build_id(&elf_file) {
         if let Some(debug_path) = find_debug_file_by_build_id(&build_id) {
@@ -330,16 +340,21 @@ fn parse_elf_symbols(file_path: &str, mappings: &[MemoryMapping]) -> Vec<Symbol>
         }
     }
 
-    // Sort by start address and infer sizes for zero-size symbols
+    // Sort by start address and infer sizes for zero-size symbols in .text
     symbols.sort_by_key(|s| s.start);
-    for i in 0..symbols.len() {
-        if symbols[i].end == symbols[i].start {
-            let inferred_end = if i + 1 < symbols.len() {
-                symbols[i + 1].start
-            } else {
-                symbols[i].start + 64
-            };
-            symbols[i].end = inferred_end;
+    if let Some((text_start, text_end)) = text_bounds {
+        for i in 0..symbols.len() {
+            if symbols[i].end == symbols[i].start
+                && symbols[i].start >= text_start
+                && symbols[i].start < text_end
+            {
+                let inferred_end = if i + 1 < symbols.len() {
+                    symbols[i + 1].start.min(text_end)
+                } else {
+                    text_end
+                };
+                symbols[i].end = inferred_end;
+            }
         }
     }
 
