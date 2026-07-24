@@ -28,7 +28,8 @@ peah [--output=filename | -o filename] [--format flamegraph|raw] [--frequency=fr
 
 Arguments:
   -o | --output
-    Where to save the results to. Defaults to stdout.
+    Where to save the results to. For flamegraph format, defaults to flamegraph.svg.
+    For raw format, defaults to stdout.
 
   --format
     Output an SVG flamegraph (default), or just raw samples for use by flamegraph tooling

@@ -473,6 +473,14 @@ fn walk_stack(pid: i32, symbol_table: &SymbolTable) -> Vec<u64> {
     // Limit stack depth to avoid infinite loops
     let max_depth = 512;
 
+    // Find the stack mapping from the initial RBP — all frame pointers must stay in it
+    let stack_mapping = match symbol_table.find_mapping(rbp) {
+        Some(m) => m,
+        None => return stack,
+    };
+    let stack_start = stack_mapping.start;
+    let stack_end = stack_mapping.end;
+
     for _ in 0..max_depth {
         if rbp == 0 {
             break;
@@ -483,11 +491,10 @@ fn walk_stack(pid: i32, symbol_table: &SymbolTable) -> Vec<u64> {
             break;
         }
 
-        // Check that RBP is in a valid mapping
-        let rbp_mapping = match symbol_table.find_mapping(rbp) {
-            Some(m) => m,
-            None => break,
-        };
+        // RBP must be within the stack mapping
+        if rbp < stack_start || rbp >= stack_end {
+            break;
+        }
 
         // Read the return address (at rbp + 8)
         let return_addr = match read_memory(pid, rbp + 8) {
@@ -510,13 +517,6 @@ fn walk_stack(pid: i32, symbol_table: &SymbolTable) -> Vec<u64> {
 
         // Next RBP must be strictly greater than current RBP (stack grows down)
         if next_rbp <= rbp {
-            break;
-        }
-
-        // Next RBP must be in the same mapping as the current RBP
-        let rbp_mapping_start = rbp_mapping.start;
-        let rbp_mapping_end = rbp_mapping.end;
-        if next_rbp < rbp_mapping_start || next_rbp >= rbp_mapping_end {
             break;
         }
 
@@ -545,6 +545,129 @@ fn get_thread_ids(pid: i32) -> Vec<i32> {
     }
 
     if tids.is_empty() { vec![pid] } else { tids }
+}
+
+/// Sample all attached tracees once, stopping each to walk its stack.
+/// Returns `true` if any targets remain alive.
+fn sample_once(
+    attached: &mut Vec<i32>,
+    tid_to_pid: &HashMap<i32, i32>,
+    symbol_tables: &HashMap<i32, SymbolTable>,
+    stack_counts: &mut HashMap<Vec<u64>, u64>,
+    shutdown: &AtomicBool,
+) -> bool {
+    let mut exited: Vec<i32> = Vec::new();
+
+    for &tid in attached.iter() {
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let pid_nix = Pid::from_raw(tid);
+
+        // Use PTRACE_INTERRUPT to stop the tracee (no signal involved)
+        if ptrace::interrupt(pid_nix).is_err() {
+            exited.push(tid);
+            continue;
+        }
+
+        // Wait for it to actually stop (non-blocking poll to stay responsive to signals)
+        let stopped = loop {
+            if shutdown.load(Ordering::Relaxed) {
+                // Try to clean up: non-blocking check if it stopped
+                match waitpid(pid_nix, Some(WaitPidFlag::WSTOPPED | WaitPidFlag::WNOHANG)) {
+                    Ok(WaitStatus::PtraceEvent(_, _, _)) | Ok(WaitStatus::Stopped(_, _)) => {
+                        let _ = ptrace::cont(pid_nix, None);
+                    }
+                    _ => {}
+                }
+                break false;
+            }
+            match waitpid(pid_nix, Some(WaitPidFlag::WSTOPPED | WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::PtraceEvent(_, _, _)) | Ok(WaitStatus::Stopped(_, _)) => {
+                    break true;
+                }
+                Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) => {
+                    exited.push(tid);
+                    break false;
+                }
+                Ok(WaitStatus::StillAlive) => {
+                    // Not stopped yet, brief yield then retry
+                    thread::sleep(Duration::from_micros(100));
+                    continue;
+                }
+                Ok(_) => break false,
+                Err(_) => {
+                    exited.push(tid);
+                    break false;
+                }
+            }
+        };
+
+        if !stopped {
+            continue;
+        }
+
+        // Get the symbol table for this TID's owning PID
+        let owning_pid = tid_to_pid.get(&tid).copied().unwrap_or(tid);
+        let symbol_table = match symbol_tables.get(&owning_pid) {
+            Some(st) => st,
+            None => {
+                let _ = ptrace::cont(pid_nix, None);
+                continue;
+            }
+        };
+
+        // Walk the stack
+        let stack_addrs = walk_stack(tid, symbol_table);
+
+        if !stack_addrs.is_empty() {
+            *stack_counts.entry(stack_addrs).or_insert(0) += 1;
+        }
+
+        // Resume the process
+        let _ = ptrace::cont(pid_nix, None);
+    }
+
+    // Remove exited processes from attached list
+    for &tid in &exited {
+        attached.retain(|&t| t != tid);
+    }
+
+    !attached.is_empty()
+}
+
+/// Resolve sampled address stacks to symbol names and produce folded stack output.
+fn resolve_stacks(
+    stack_counts: &HashMap<Vec<u64>, u64>,
+    symbol_tables: &HashMap<i32, SymbolTable>,
+) -> Vec<u8> {
+    let mut name_cache: HashMap<u64, String> = HashMap::new();
+    let mut raw_output = Vec::new();
+    for (stack_addrs, count) in stack_counts {
+        for &addr in stack_addrs.iter() {
+            if !name_cache.contains_key(&addr) {
+                let mut resolved = None;
+                for st in symbol_tables.values() {
+                    let name = st.resolve(addr);
+                    if !name.starts_with("0x") {
+                        resolved = Some(name);
+                        break;
+                    }
+                }
+                let name = resolved.unwrap_or_else(|| format!("0x{:x}", addr));
+                name_cache.insert(addr, name);
+            }
+        }
+        let line: String = stack_addrs
+            .iter()
+            .rev()
+            .map(|addr| name_cache[addr].as_str())
+            .collect::<Vec<_>>()
+            .join(";");
+        writeln!(raw_output, "{} {}", line, count).unwrap();
+    }
+    raw_output
 }
 
 fn main() {
@@ -619,9 +742,8 @@ fn main() {
         })
         .collect();
 
-    // Collect samples: deduplicate stacks at sampling time (address-level)
+    // Collect samples
     let mut stack_counts: HashMap<Vec<u64>, u64> = HashMap::new();
-    let mut exited: Vec<i32> = Vec::new();
 
     eprintln!(
         "Profiling {} target(s) at {}Hz. Press Ctrl+C to stop.",
@@ -630,98 +752,26 @@ fn main() {
     );
 
     while !shutdown.load(Ordering::Relaxed) {
-        // Remove exited processes from attached list
-        for &tid in &exited {
-            attached.retain(|&t| t != tid);
-        }
-        exited.clear();
-
-        if attached.is_empty() {
-            break;
-        }
-
         thread::sleep(sleep_duration);
 
         if shutdown.load(Ordering::Relaxed) {
             break;
         }
 
-        for &tid in &attached {
-            if shutdown.load(Ordering::Relaxed) {
-                break;
-            }
-
-            let pid_nix = Pid::from_raw(tid);
-
-            // Use PTRACE_INTERRUPT to stop the tracee (no signal involved)
-            if ptrace::interrupt(pid_nix).is_err() {
-                exited.push(tid);
-                continue;
-            }
-
-            // Wait for it to actually stop (non-blocking poll to stay responsive to signals)
-            let stopped = loop {
-                if shutdown.load(Ordering::Relaxed) {
-                    // Try to clean up: non-blocking check if it stopped
-                    match waitpid(pid_nix, Some(WaitPidFlag::WSTOPPED | WaitPidFlag::WNOHANG)) {
-                        Ok(WaitStatus::PtraceEvent(_, _, _)) | Ok(WaitStatus::Stopped(_, _)) => {
-                            let _ = ptrace::cont(pid_nix, None);
-                        }
-                        _ => {}
-                    }
-                    break false;
-                }
-                match waitpid(pid_nix, Some(WaitPidFlag::WSTOPPED | WaitPidFlag::WNOHANG)) {
-                    Ok(WaitStatus::PtraceEvent(_, _, _)) | Ok(WaitStatus::Stopped(_, _)) => {
-                        break true;
-                    }
-                    Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) => {
-                        exited.push(tid);
-                        break false;
-                    }
-                    Ok(WaitStatus::StillAlive) => {
-                        // Not stopped yet, brief yield then retry
-                        thread::sleep(Duration::from_micros(100));
-                        continue;
-                    }
-                    Ok(_) => break false,
-                    Err(_) => {
-                        exited.push(tid);
-                        break false;
-                    }
-                }
-            };
-
-            if !stopped {
-                continue;
-            }
-
-            // Get the symbol table for this TID's owning PID
-            let owning_pid = tid_to_pid.get(&tid).copied().unwrap_or(tid);
-            let symbol_table = match symbol_tables.get(&owning_pid) {
-                Some(st) => st,
-                None => {
-                    let _ = ptrace::cont(pid_nix, None);
-                    continue;
-                }
-            };
-
-            // Walk the stack
-            let stack_addrs = walk_stack(tid, symbol_table);
-
-            if !stack_addrs.is_empty() {
-                *stack_counts.entry(stack_addrs).or_insert(0) += 1;
-            }
-
-            // Resume the process
-            let _ = ptrace::cont(pid_nix, None);
+        if !sample_once(
+            &mut attached,
+            &tid_to_pid,
+            &symbol_tables,
+            &mut stack_counts,
+            &shutdown,
+        ) {
+            break;
         }
     }
 
     // Detach from all remaining targets
     for &tid in &attached {
         let pid_nix = Pid::from_raw(tid);
-        // Stop the tracee so we can cleanly detach (no pending signal to worry about)
         let _ = ptrace::interrupt(pid_nix);
         let _ = waitpid(pid_nix, Some(WaitPidFlag::WSTOPPED));
         let _ = ptrace::detach(pid_nix, None);
@@ -734,34 +784,7 @@ fn main() {
         stack_counts.len()
     );
 
-    // Resolve addresses to symbol names with caching
-    let mut name_cache: HashMap<u64, String> = HashMap::new();
-    let mut raw_output = Vec::new();
-    for (stack_addrs, count) in &stack_counts {
-        // Resolve in reverse order (bottom of stack first)
-        // Ensure all addresses are in the cache
-        for &addr in stack_addrs.iter() {
-            if !name_cache.contains_key(&addr) {
-                let mut resolved = None;
-                for st in symbol_tables.values() {
-                    let name = st.resolve(addr);
-                    if !name.starts_with("0x") {
-                        resolved = Some(name);
-                        break;
-                    }
-                }
-                let name = resolved.unwrap_or_else(|| format!("0x{:x}", addr));
-                name_cache.insert(addr, name);
-            }
-        }
-        let line: String = stack_addrs
-            .iter()
-            .rev()
-            .map(|addr| name_cache[addr].as_str())
-            .collect::<Vec<_>>()
-            .join(";");
-        writeln!(raw_output, "{} {}", line, count).unwrap();
-    }
+    let raw_output = resolve_stacks(&stack_counts, &symbol_tables);
 
     // Write output
     match args.format {
@@ -769,6 +792,9 @@ fn main() {
             write_output(&args.output, &raw_output);
         }
         OutputFormat::Flamegraph => {
+            let output_path = args
+                .output
+                .or_else(|| Some(PathBuf::from("flamegraph.svg")));
             let mut flamegraph_opts = inferno::flamegraph::Options::default();
             let mut svg_data = Vec::new();
             if let Err(e) = inferno::flamegraph::from_reader(
@@ -778,10 +804,10 @@ fn main() {
             ) {
                 eprintln!("Error generating flamegraph: {}", e);
                 // Fall back to raw output
-                write_output(&args.output, &raw_output);
+                write_output(&output_path, &raw_output);
                 return;
             }
-            write_output(&args.output, &svg_data);
+            write_output(&output_path, &svg_data);
         }
     }
 }
